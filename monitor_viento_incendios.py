@@ -268,9 +268,12 @@ def _fecha_iso(v):
 
 def _leer_csv_incendios(url):
     """Lee un CSV de incendios (columnas lat/lon) y lo entrega como lista de 'features' tipo GeoJSON."""
-    r = requests.get(url, timeout=60)
-    r.raise_for_status()
-    texto = r.content.decode("utf-8-sig", errors="replace")
+    if url.lower().startswith("http"):
+        r = requests.get(url, timeout=60)
+        r.raise_for_status()
+        texto = r.content.decode("utf-8-sig", errors="replace")
+    else:
+        texto = Path(url).read_text(encoding="utf-8-sig")
     lector = csv.DictReader(texto.splitlines())
     feats, descartadas = [], 0
     for fila in lector:
@@ -295,11 +298,11 @@ def _leer_csv_incendios(url):
     return feats
 
 
-def cargar_incendios(est):
+def cargar_incendios(est, url_override=None):
     """Devuelve (lista_de_incendios_activos, fuente_ok)."""
-    if MOCK:
+    if MOCK and not url_override:
         return mock_incendios(est), True
-    url = os.environ.get("CONAF_URL") or CFG["conaf"]["url"]
+    url = url_override or os.environ.get("CONAF_URL") or CFG["conaf"]["url"]
     if not url:
         advertir("No hay URL de CONAF configurada (variable CONAF_URL o config.json).")
         return [], False
@@ -553,13 +556,25 @@ def evaluar(est, fuegos, fuente_incendios_ok, viento):
     return puntos, lineas, stamp_utc, stamp_cl
 
 
-def escribir_salidas(puntos, lineas, fuegos, fuente_ok, estado_viento, edad_viento, stamp_utc, stamp_cl):
-    SALIDA.mkdir(parents=True, exist_ok=True)
+def escribir_salidas(puntos, lineas, fuegos, fuente_ok, estado_viento, edad_viento, stamp_utc, stamp_cl,
+                     salida=None, prueba=False):
+    SALIDA_ = salida or SALIDA
+    SALIDA_.mkdir(parents=True, exist_ok=True)
 
     def gj(feats):
         return json.dumps({"type": "FeatureCollection", "features": feats}, ensure_ascii=False)
-    (SALIDA / "establecimientos_viento.geojson").write_text(gj(puntos), encoding="utf-8")
-    (SALIDA / "lineas_fuego_establecimiento.geojson").write_text(gj(lineas), encoding="utf-8")
+    (SALIDA_ / "establecimientos_viento.geojson").write_text(gj(puntos), encoding="utf-8")
+    (SALIDA_ / "lineas_fuego_establecimiento.geojson").write_text(gj(lineas), encoding="utf-8")
+    # Mismo contenido en CSV (con columnas lat/lon): lo leen también los visores antiguos
+    # (Web AppBuilder), que no dibujan capas GeoJSON.
+    if puntos:
+        campos = list(puntos[0]["properties"].keys()) + ["lat", "lon"]
+        with open(SALIDA_ / "establecimientos_viento.csv", "w", encoding="utf-8", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(campos)
+            for f_ in puntos:
+                lo_, la_ = f_["geometry"]["coordinates"][:2]
+                w.writerow([("" if f_["properties"].get(c) is None else f_["properties"].get(c)) for c in campos[:-2]] + [la_, lo_])
     conteo = {}
     for p in puntos:
         k = p["properties"]["estado"]
@@ -571,26 +586,30 @@ def escribir_salidas(puntos, lineas, fuegos, fuente_ok, estado_viento, edad_vien
         "edad_viento_min": None if edad_viento is None else round(edad_viento),
         "conteo_estados": conteo, "advertencias": ADVERTENCIAS,
     }
-    (SALIDA / "estado.json").write_text(json.dumps(estado, ensure_ascii=False, indent=2), encoding="utf-8")
+    (SALIDA_ / "estado.json").write_text(json.dumps(estado, ensure_ascii=False, indent=2), encoding="utf-8")
     filas = "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in sorted(conteo.items(), key=lambda kv: -RANK.get(kv[0], 0)))
     adv = "".join(f"<li>{a}</li>" for a in ADVERTENCIAS) or "<li>Sin advertencias</li>"
+    BANNER = ('<p style="background:#fff3cd;border:1px solid #e0a800;padding:8px 12px"><b>PRUEBA:</b> '
+              'incendios SIMULADOS (data/incendios_simulados.csv) con el viento real. No usar para decisiones.</p>'
+              if prueba else "")
     html = f"""<!doctype html><html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Monitor viento–incendios</title>
 <style>body{{font-family:system-ui,sans-serif;max-width:640px;margin:24px auto;padding:0 16px;color:#1B2140}}
 td,th{{padding:4px 12px;border-bottom:1px solid #ddd;text-align:left}}</style></head><body>
-<h2>Monitor viento–incendios · Servicio de Salud Maule</h2>
+{BANNER}<h2>Monitor viento–incendios · Servicio de Salud Maule</h2>
 <p>Última actualización: <b>{stamp_cl}</b> (hora Chile). Fuente CONAF: <b>{'OK' if fuente_ok else 'SIN DATO'}</b>.
 Viento: <b>{estado_viento}</b>. Incendios activos en el área: <b>{len(fuegos)}</b>.</p>
 <table><tr><th>Estado</th><th>Establecimientos</th></tr>{filas}</table>
 <h3>Capas</h3><ul>
 <li><a href="establecimientos_viento.geojson">establecimientos_viento.geojson</a></li>
+<li><a href="establecimientos_viento.csv">establecimientos_viento.csv</a></li>
 <li><a href="lineas_fuego_establecimiento.geojson">lineas_fuego_establecimiento.geojson</a></li>
 <li><a href="estado.json">estado.json</a></li></ul>
 <h3>Advertencias</h3><ul>{adv}</ul>
 <p style="color:#5B6280;font-size:13px">Herramienta de tamizaje basada en modelos de 9–25 km. No reemplaza el análisis de CONAF/SENAPRED.</p>
 </body></html>"""
-    (SALIDA / "index.html").write_text(html, encoding="utf-8")
-    log(f"Salidas escritas en {SALIDA}: {conteo}")
+    (SALIDA_ / "index.html").write_text(html, encoding="utf-8")
+    log(f"Salidas escritas en {SALIDA_}: {conteo}")
 
 
 def main():
@@ -602,6 +621,19 @@ def main():
     viento, estado_viento, edad = obtener_viento(celdas)
     puntos, lineas, s_utc, s_cl = evaluar(est, fuegos, fuente_ok, viento)
     escribir_salidas(puntos, lineas, fuegos, fuente_ok, estado_viento, edad, s_utc, s_cl)
+
+    # Salida de PRUEBA: incendios simulados (archivo editable) + viento real, en site/prueba/
+    sim = AQUI / "data" / "incendios_simulados.csv"
+    if sim.exists() and not MOCK:
+        try:
+            f_sim, ok_sim = cargar_incendios(est, url_override=str(sim))
+            p2, l2, u2, c2 = evaluar(est, f_sim, ok_sim, viento)
+            for x in p2 + l2:
+                x["properties"]["simulado"] = "SI"
+            escribir_salidas(p2, l2, f_sim, ok_sim, estado_viento, edad, u2, c2,
+                             salida=SALIDA / "prueba", prueba=True)
+        except Exception as e:  # noqa: BLE001
+            log(f"[prueba] no se pudo generar la salida simulada: {e}")
 
 
 if __name__ == "__main__":
